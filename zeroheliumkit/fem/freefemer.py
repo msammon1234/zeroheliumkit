@@ -364,8 +364,8 @@ class EDPpreparer():
             if c.get('curvature_config'):
                 code += self.add_helium_curvature_edp(c)
                 break
-        code += self.script_create_savefiles(electrode_name)
         code += self.script_load_packages_and_mesh()
+        code += self.script_create_savefiles(electrode_name)
         code += self.script_declare_variables()
         code += self.script_create_coupling_const_matrix()
         code += self.script_problem_definition(electrode_name)
