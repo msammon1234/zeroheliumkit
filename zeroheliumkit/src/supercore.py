@@ -11,13 +11,15 @@ Classes
 
 import numpy as np
 
+from warnings import warn
 from dataclasses import dataclass
 from shapely import (line_locate_point, line_interpolate_point, intersection_all, distance)
-from shapely import LineString, Point
+from shapely import LineString, Point, Polygon, MultiLineString, MultiPolygon, GeometryCollection, MultiPoint
 
 from .anchors import Anchor, MultiAnchor, Skeletone, Layer
 from .core import Structure, Entity
-from .geometries import ArcLine
+from .geometries import ArcLine, Taper
+from .plotting import ColorHandler
 from .utils import (fmodnew, flatten_lines, to_geometry_list, round_corner, buffer_line_with_variable_width)
 from .functions import get_normals_along_line
 from .routing import create_route
@@ -231,7 +233,7 @@ class SuperStructure(Structure):
 
         # remove or not to remove anchors used for routing
         if rm_anchor==True:
-            self.anchors.remove(anchors)
+            self.anchors.remove(*anchors)
         elif isinstance(rm_anchor, (str, tuple)):
             self.anchors.remove(rm_anchor)
 
@@ -385,6 +387,49 @@ class SuperStructure(Structure):
         return self
 
 
+class GeomCollection(SuperStructure):
+    """
+    Represents a collection of geometries.
+    Class attributes are created by layers dictionary.
+
+    Args:
+        layers (dict): Dictionary containing the layers and corresponding polygons/skeletone/anchors/colors.
+    """
+    def __init__(self, layers: dict=None):
+        super().__init__(route_config={"radius": 50, "num_segments": 13})
+        if layers:
+            for items in layers.items():
+                match items:
+                    case ("skeletone", LineString()) | ("skeletone", MultiLineString()):
+                        self.skeletone.lines = items[1]
+                    case ("skeletone", Skeletone()):
+                        self.skeletone = items[1]
+                    case ("skeletone", GeometryCollection()):
+                        warn(message="imported skeletone contains GeometryCollection object. It will be ignored.")
+                    case ("anchors", MultiAnchor()):
+                        self.anchors = items[1]
+                    case ("anchors", MultiPoint()):
+                        for i, pt in enumerate(items[1].geoms):
+                            self.anchors.add(Anchor(pt, 0, "anchor" + str(i)))
+                    case ("colors", ColorHandler()):
+                        pass
+                        # self.colors = items[1]
+                    case (str(), Polygon()) | (str(), MultiPolygon()):
+                        layer = Layer(name=items[0], polygons=items[1])
+                        self.layers.append(items[0])
+                        setattr(self, items[0], layer)
+                    case _:
+                        self.layers.append(items[0])
+                        setattr(self, *items)
+
+        if not hasattr(self, "anchors"):
+            self.anchors = MultiAnchor()
+
+        if not hasattr(self, "skeletone"):
+            self.skeletone = Skeletone()
+
+        # if self.colors.is_empty:
+        #     self.colors.update_colors(self.layers)
 
 
 class ContinuousLineBuilder():
@@ -409,7 +454,7 @@ class ContinuousLineBuilder():
 
     __slots__ = ("routing", "layers", "objs_along",
                  "absolute_angle", "skeletone", "anchors",
-                 "starting_coords", "structure")
+                 "starting_coords", "structure", "master_skeletone")
 
     def __init__(self,
                  routing: RoutingConfig=None,
@@ -423,6 +468,7 @@ class ContinuousLineBuilder():
         """The configuration for adding objects along the skeleton line."""
         self.absolute_angle = 0
         """The current absolute angle of the line being built."""
+        self.master_skeletone = Skeletone()
 
 
     def __repr__(self):
@@ -524,7 +570,10 @@ class ContinuousLineBuilder():
         Returns:
             ContinuousLineBuilder: The instance of the ContinuousLineBuilder with the updated anchor.
         """
-        _, end_p = self.skeletone.boundary
+        if self.skeletone.lines.is_empty:
+            end_p = self.starting_coords
+        else:
+            _, end_p = self.skeletone.boundary
         if type == "absolute":
             angle = angle
         elif type == "relative":
@@ -645,6 +694,10 @@ class ContinuousLineBuilder():
         for k,v in kwargs.items():
             setattr(self.objs_along, k, v)
 
+        # if not self.master_skeletone.lines.is_empty:
+        self.master_skeletone.add(self.skeletone.lines)
+        self.skeletone = self.master_skeletone
+
         num = int(self.skeletone.length / self.objs_along.spacing) + 1
 
         p1, p2 = self.skeletone.boundary
@@ -659,6 +712,9 @@ class ContinuousLineBuilder():
         else:
             locs = np.linspace(start_point, end_point, num=num, endpoint=True)[1:-1]
 
+        if locs.size == 0:
+            warn(message="No locations to add objects along the skeleton line. Check the spacing and endpoints settings.")
+            return self
 
         pts = line_interpolate_point(self.skeletone.lines, locs, normalized=True).tolist()
         normal_angles = get_normals_along_line(self.skeletone.lines, locs)   # figure out why extra_rotation is added
@@ -709,6 +765,39 @@ class ContinuousLineBuilder():
         self.structure.append(s)
 
 
-    def taper(self, length: float|int, layers: dict):
-        # TODO: Implement tapering
-        pass
+    def taper(self, length: float|int, layers: dict) -> 'ContinuousLineBuilder':
+        """
+        Adds tapered structure with a given 'layers' config. After this step the 'layers' attribute is updated.
+
+        Args:
+            length (float|int): Taper length.
+            layers (dict): new layers config, should have the same keys as in original one. 
+
+        Returns:
+            ContinuousLineBuilder: The instance of the ContinuousLineBuilder with the updated structure.
+        """
+        self.build_layers(cap_style="flat")
+
+        _, p2 = self.skeletone.boundary
+        self.structure.anchors.add(Anchor(p2, self.absolute_angle, "m1"))
+
+        taper_layers = {}
+        for k,v in self.layers.items():
+            taper_layers[k] = (v, layers.get(k))
+
+        tp = Taper(length=length, layers=taper_layers, alabel=("tp1", "tp2"))
+        
+        self.structure.append(tp, anchoring=("m1", "tp1"), direction_snap=True, remove_anchor=True)
+        self.master_skeletone.add(self.skeletone.lines)
+        self.master_skeletone.add(self.structure.skeletone.lines)
+        self.structure.skeletone.remove()
+        
+
+        self.skeletone = Skeletone()
+        """The Skeletone object representing the skeleton line."""
+        self.starting_coords = self.structure.anchors["tp2"].coords
+        self.layers = layers
+
+        self.structure.anchors.remove()
+
+        return self

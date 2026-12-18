@@ -6,7 +6,7 @@ Functions:
     Flattens a nested list into a single list.
 - find_max_index(arr: list) -> int:
     Finds the index of the maximum value in a 2D array.
-- find_nearest(array: list, value: float | int) -> int: 
+- find_nearest(array: list, value: float | int) -> int:
     Finds the index of the element in an array that is closest to a given value.
 - center_within_area(x0: float, y0: float, xlist: list, ylist: list, tol=0.25) -> bool:
     Checks if a point (x0, y0) is within the specified area defined by xlist and ylist.
@@ -44,6 +44,8 @@ from typing import Callable
 from numpy import ma
 from numpy.typing import ArrayLike
 from scipy.ndimage import gaussian_filter
+from scipy.interpolate import RegularGridInterpolator
+from matplotlib.ticker import MaxNLocator
 from dataclasses import dataclass
 from shapely import Polygon, Point
 from pathlib import Path
@@ -111,7 +113,7 @@ def crop_vector(x: ArrayLike, xrange: tuple) -> tuple:
 
 
 def crop_matrix(U: ArrayLike, x_idxs: tuple, y_idxs: tuple) -> ArrayLike:
-    """Crops the matrix to the boundaries specified by xrange and yrange. 
+    """Crops the matrix to the boundaries specified by xrange and yrange.
 
     Args:
     ----
@@ -162,7 +164,7 @@ def make_masked(couplings: CouplingConstants, mask_area: Polygon) -> CouplingCon
     Args:
         couplings (CouplingConstants): The coupling constants to be masked.
         mask_area (Polygon): The polygon representing the crop area.
-    
+
     Returns:
         CouplingConstants: The masked coupling constants.
     """
@@ -184,7 +186,7 @@ def make_cropped(couplings: CouplingConstants, xrange: tuple=(-1,1), yrange: tup
         couplings (CouplingConstants): The coupling constants to be cropped.
         xrange (tuple, optional): The range of x-values to crop the data. Defaults to (-1, 1).
         yrange (tuple, optional): The range of y-values to crop the data. Defaults to (-1, 1).
-    
+
     Returns:
         CouplingConstants: The cropped coupling constants.
     """
@@ -206,7 +208,7 @@ def make_symmetric(
         ) -> CouplingConstants:
     """
     Makes the coupling constants symmetric based on the specified symmetry axis and electrode pairs.
-    
+
     Args:
         couplings (CouplingConstants): The coupling constants to be made symmetric.
         axis (str): The axis of symmetry ('x' or 'y').
@@ -270,13 +272,13 @@ def make_symmetric(
 def make_smooth(couplings: CouplingConstants, sigma: int, **kwargs) -> CouplingConstants:
     """
     Smooths the coupling constants of the fieldreader object using a Gaussian filter.
-    
+
     Args:
         couplings (CouplingConstants): The coupling constants to be smoothed.
         gaussian_power (int): The power of the Gaussian filter.
         **kwargs: Additional keyword arguments to pass to the Gaussian filter.
-            See documentation <https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.gaussian_filter.html>`_.        
-        
+            See documentation <https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.gaussian_filter.html>`_.
+
     Returns:
         CouplingConstants: The smoothed coupling constants.
     """
@@ -288,6 +290,151 @@ def make_smooth(couplings: CouplingConstants, sigma: int, **kwargs) -> CouplingC
 
     return smoothedcouplings
 
+
+def sample_path(vertices: dict, path: list, step: float):
+    """Sample points along a polyline through named vertices.
+
+    Each segment is divided into equal intervals no longer than ``step``,
+    so the actual spacing is at most ``step`` and may differ slightly
+    between segments. Every vertex on the path is included exactly once
+    at its position in the sequence.
+
+    Args:
+        vertices (dict): Named vertices, e.g. ``{"A": (0, 0), "B": (1, 2)}``.
+        path (list): Sequence of vertex names defining the path, e.g.
+            ``["A", "B", "C", "A"]``. Vertices may repeat.
+        step (float): Maximum distance between consecutive sample points,
+            in the same units as the vertex coordinates.
+
+    Returns:
+        tuple:
+            - xy (np.ndarray): Sample points, shape ``(n_points, 2)``,
+              columns are ``(x, y)``.
+            - s (np.ndarray): Cumulative distance along the path for each
+              point, shape ``(n_points,)``, starting at 0.
+            - vertex_s (np.ndarray): Cumulative distance at each vertex in
+              ``path``, shape ``(len(path),)``.
+
+    Raises:
+        KeyError: If a name in ``path`` is not in ``vertices``.
+    """
+    pts = np.array([vertices[name] for name in path], dtype=float)
+    seg_vecs = np.diff(pts, axis=0)
+    seg_lens = np.linalg.norm(seg_vecs, axis=1)
+
+    xy_list, s_list = [], []
+    s0 = 0.0
+    for p0, vec, L in zip(pts[:-1], seg_vecs, seg_lens):
+        n = max(int(np.ceil(L / step)), 1)
+        t = np.linspace(0, 1, n, endpoint=False)    # endpoint added by next segment
+        xy_list.append(p0 + t[:, None] * vec)
+        s_list.append(s0 + t * L)
+        s0 += L
+    xy_list.append(pts[-1:])                         # final vertex
+    s_list.append([s0])
+
+    xy = np.vstack(xy_list)
+    s = np.concatenate(s_list)
+    vertex_s = np.concatenate([[0], np.cumsum(seg_lens)])
+    return xy, s, vertex_s
+
+
+def extract_along_path(x: np.ndarray, y: np.ndarray, Z: np.ndarray, vertices: dict, path: list, step=None, method="linear"):
+    """Interpolate a 2D array along a polyline through named vertices.
+
+    Args:
+        x (np.ndarray): x-axis values, shape ``(nx,)``, strictly increasing.
+        y (np.ndarray): y-axis values, shape ``(ny,)``, strictly increasing.
+        Z (np.ndarray): Data on the grid, shape ``(ny, nx)``, indexed as
+            ``Z[iy, ix]``, i.e. ``Z[i, j] = f(x[j], y[i])``.
+        vertices (dict): Named vertices, e.g. ``{"A": (0, 0), "B": (1, 2)}``.
+        path (list): Sequence of vertex names defining the path. Vertices
+            may repeat.
+        step (float, optional): Maximum distance between sample points.
+            Defaults to half the smallest grid spacing in ``x`` or ``y``.
+        method (str, optional): Interpolation method passed to
+            ``scipy.interpolate.RegularGridInterpolator``, e.g.
+            ``"linear"``, ``"nearest"``, ``"cubic"``. Defaults to
+            ``"linear"``.
+
+    Returns:
+        tuple:
+            - s (np.ndarray): Cumulative distance along the path,
+              shape ``(n_points,)``.
+            - values (np.ndarray): Interpolated values of ``Z`` at each
+              sample point, shape ``(n_points,)``. Points outside the grid
+              are ``NaN``.
+            - xy (np.ndarray): Sample points, shape ``(n_points, 2)``,
+              columns are ``(x, y)``.
+            - vertex_s (np.ndarray): Cumulative distance at each vertex in
+              ``path``, shape ``(len(path),)``.
+    """
+    if step is None:
+        step = min(np.min(np.diff(x)), np.min(np.diff(y))) / 2   # finer than the grid
+    interp = RegularGridInterpolator((y, x), Z, method=method,
+                                     bounds_error=False, fill_value=np.nan)
+    xy, s, vertex_s = sample_path(vertices, path, step)
+    values = interp(xy[:, ::-1])                     # interpolator expects (y, x) order
+    return s, values, xy, vertex_s
+
+
+def segment_coordinate_ticks(vertices, path, vertex_s, axis="auto", nbins=4, edge_frac=0.08):
+    """Compute tick positions inside each path segment at round coordinate values.
+
+    For each segment, one coordinate (x or y) is chosen. Round values of
+    that coordinate within the segment's range are found with
+    ``MaxNLocator`` and mapped to positions along the path, so tick labels
+    show actual coordinates rather than path distance.
+
+    Args:
+        vertices (dict): Named vertices, e.g. ``{"A": (0, 0), "B": (1, 2)}``.
+        path (list): Sequence of vertex names defining the path.
+        vertex_s (np.ndarray): Cumulative distance at each vertex in
+            ``path``, as returned by ``sample_path``.
+        axis (str or list, optional): Coordinate to label in each segment:
+            ``"x"``, ``"y"``, or ``"auto"`` (the coordinate that changes
+            more along the segment). A list gives one entry per segment
+            (``len(path) - 1`` entries). If the chosen coordinate is
+            constant on a segment, the other one is used. Defaults to
+            ``"auto"``.
+        nbins (int, optional): Target number of intervals per segment
+            passed to ``MaxNLocator``; controls tick density. Defaults to 4.
+        edge_frac (float, optional): Ticks closer to a vertex than this
+            fraction of the segment length are dropped, to avoid crowding
+            vertex labels. Defaults to 0.08.
+
+    Returns:
+        tuple:
+            - positions (np.ndarray): Tick positions along the path, in
+              the same units as ``vertex_s``.
+            - labels (list of str): Coordinate value for each tick,
+              formatted with ``:g``.
+    """
+    pts = np.array([vertices[n] for n in path], dtype=float)
+    n_seg = len(pts) - 1
+    axes = [axis] * n_seg if isinstance(axis, str) else list(axis)
+
+    positions, labels = [], []
+    for k in range(n_seg):
+        p0, p1 = pts[k], pts[k + 1]
+        d = p1 - p0
+        ax_k = axes[k]
+        if ax_k == "auto":
+            ax_k = "x" if abs(d[0]) >= abs(d[1]) else "y"
+        i = 0 if ax_k == "x" else 1
+        if d[i] == 0:                      # no change along that axis: use the other
+            i = 1 - i
+        if d[i] == 0:
+            continue                        # zero-length segment
+
+        v0, v1 = p0[i], p1[i]
+        lo, hi = sorted((v0, v1))
+        for v in MaxNLocator(nbins=nbins).tick_values(lo, hi):
+            t = (v - v0) / (v1 - v0)        # fraction along segment
+            if edge_frac < t < 1 - edge_frac:
+                positions.append(vertex_s[k] + t * (vertex_s[k + 1] - vertex_s[k]))
+                labels.append(f"{v:g}")
+    return np.array(positions), labels
 
 
 class FreeFemResultParser():
@@ -325,7 +472,7 @@ class FreeFemResultParser():
             table.append(row)
         print(tabulate(table, headers=col_names))
 
-    
+
     def load_data(self, savedir: str, fname: str):
         """
         Loads electrode field data from a Parquet file and organizes it into a structured dictionary.
@@ -367,7 +514,7 @@ class FreeFemResultParser():
 
 
     def get_capacitance_matrix(self):
-        """ Returns the capacitance matrix from the metadata. """
+        """ Returns the capacitance matrix from the metadata. Rows and columns order follows electrodes order in metadata. Units are multiples of 8.854 aF (eps0 * um= 8.8..x 10^-18 F) """
         return self.metadata["Capacitance Matrix"]
 
 
@@ -457,19 +604,26 @@ class FieldAnalyzer():
             np.ndarray: The gradient of the potential data.
         """
         assert grad_axis in ["x", "y"], "grad_axis must be either 'x' or 'y'"
+        
+        if grad_axis == "x":
+            grad = np.gradient(self.potential, self.couplings.x, axis=1)
+        elif grad_axis == "y":
+            grad = np.gradient(self.potential, self.couplings.y, axis=0)
+
         if slice is None:
-            if grad_axis == "x":
-                return np.gradient(self.potential, self.couplings.x, axis=1)
-            elif grad_axis == "y":
-                return np.gradient(self.potential, self.couplings.y, axis=0)
+            return grad
         else:
-            data = self.get_data(slice)
-            if grad_axis == "x":
-                return np.gradient(data, self.couplings.x)
-            elif grad_axis == "y":
-                return np.gradient(data, self.couplings.y)
+            assert len(slice) == 2, "slice must be a tuple of length 2"
+            assert slice[0] in ["x", "y"], "slice[0] must be either 'x' or 'y'"
+            assert isinstance(slice[1], (int, float)), "slice[1] must be a number"
+            if slice[0] == "x":
+                idx = find_nearest(self.couplings.y, slice[1])
+                return grad[idx, :]
+            elif slice[0] == "y":
+                idx = find_nearest(self.couplings.x, slice[1])
+                return grad[:, idx]
             else:
-                raise ValueError("Invalid grad_axis. Must be either 'x' or 'y'.")
+                raise ValueError("Invalid slice[0]. Must be either 'x' or 'y'.")
 
 
     def plot2D_data(self, ax=None, num_levels: int=17, zero_line :float | int=None, **kwargs):
@@ -571,7 +725,7 @@ class FieldAnalyzer():
         else:
             raise ValueError("Invalid slice[0]. Must be either 'x' or 'y'.")
         y = self.get_data(slice)
-        
+
         ax.plot(x, y * scale + add_offset, **kwargs)
         ax.set_xlabel(xlabel)
 
@@ -600,9 +754,97 @@ class FieldAnalyzer():
         else:
             raise ValueError("Invalid slice[0]. Must be either 'x' or 'y'.")
         y = self.get_gradient(grad_axis, slice)
-        
+
         ax.plot(x, y * scale + add_offset, **kwargs)
         ax.set_xlabel(xlabel)
+
+
+    def plot_along_path(self, vertices: dict, path: list, scale=1, ax=None, return_path=False):
+        """Plot the potential along a polyline through named vertices.
+
+        The potential is interpolated on the ``self.couplings.x`` /
+        ``self.couplings.y`` grid and plotted against distance along the
+        path. The x-axis has ticks at the vertices, with bold vertex names,
+        plus ticks inside each segment labeled with the actual x or y
+        coordinate (see ``segment_coordinate_ticks``). Dashed vertical lines
+        mark the vertices.
+
+        Args:
+            vertices (dict): Named vertices, e.g. ``{"A": (0, 0), "B": (1, 2)}``,
+                in the same units as ``self.couplings.x`` and ``self.couplings.y``.
+            path (list): Sequence of vertex names defining the path, e.g.
+                ``["A", "B", "C", "A"]``. Vertices may repeat.
+            scale (float, optional): Factor applied to ``self.potential``
+                before plotting (e.g. for unit conversion or sign flip).
+                Defaults to 1.
+            ax (matplotlib.axes.Axes, optional): Axes to plot on. If None,
+                a new one is created with ``_default_ax()``.
+            return_path (bool, optional): If True, return the sampled path
+                data. Defaults to False.
+
+        Returns:
+            tuple or None: If ``return_path`` is True:
+                - s (np.ndarray): Cumulative distance along the path,
+                  shape ``(n_points,)``.
+                - vals (np.ndarray): Scaled potential at each sample point,
+                  shape ``(n_points,)``. Points outside the grid are ``NaN``.
+                - xy (np.ndarray): Sample points, shape ``(n_points, 2)``,
+                  columns are ``(x, y)``.
+                - vertex_s (np.ndarray): Cumulative distance at each vertex
+                  in ``path``, shape ``(len(path),)``.
+            Otherwise None.
+        """
+        s, vals, xy, vertex_s = extract_along_path(self.couplings.x, self.couplings.y, scale * self.potential, vertices, path)
+
+        if ax is None:
+            ax = _default_ax()
+
+        ax.plot(s, vals)
+        for vs in vertex_s:
+            ax.axvline(vs, color="gray", lw=0.8, ls="--")
+
+        # major ticks: vertex names
+        ax.set_xticks(vertex_s, path)
+        for vs in vertex_s:
+            ax.axvline(vs, color="gray", lw=0.8, ls="--")
+
+        coord_pos, coord_lab = segment_coordinate_ticks(vertices, path, vertex_s, axis="auto")
+
+        # merge vertex ticks and coordinate ticks into one major set
+        ticks = [(p, lab, True) for p, lab in zip(vertex_s, path)] + \
+                [(p, lab, False) for p, lab in zip(coord_pos, coord_lab)]
+        ticks.sort(key=lambda t: t[0])
+        pos, labs, is_vertex = zip(*ticks)
+
+        ax.set_xticks(pos, labs)
+        ax.minorticks_off()
+
+        for label, vtx in zip(ax.get_xticklabels(), is_vertex):
+            if vtx:
+                label.set_fontweight("bold")
+
+        ax.set_xlim(s[0], s[-1])
+        ax.set_xlabel("path")
+        ax.grid(alpha=0.25)
+
+        if return_path:
+            return s, vals, xy, vertex_s
+
+
+    def plot_vertices(self, vertices: dict, path: list=None, ax=None, color="k"):
+        """Plots vertices"""
+        if ax is None:
+            ax = _default_ax()
+
+        if path is None:
+            pts = np.array(list(vertices.values()))
+        else:
+            pts = np.array([vertices[name] for name in path])
+        ax.plot(pts[:, 0], pts[:, 1], "--", lw=1.5, color=color)
+
+        for name, (vx, vy) in vertices.items():
+            ax.plot(vx, vy, "o", color=color)
+            ax.annotate(name, (vx, vy), xytext=(5, 5), textcoords="offset points", color=color)
 
 
     def print_voltages(self) -> None:
